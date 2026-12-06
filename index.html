@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="no">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#151515">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Skanner">
+<meta name="description" content="Skann dokumenter med kameraet, les teksten og del som PDF.">
+<title>Lommeskanner</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" type="image/png" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;800&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+
+<!-- Bibliotek -->
+<section class="view on" id="vLib" aria-label="Dokumenter">
+  <header class="top">
+    <h1>Lommeskanner</h1>
+    <button class="btn sm" id="installBtn" hidden>Installer</button>
+  </header>
+  <div class="search"><input id="q" type="search" placeholder="Søk i navn og tekst" aria-label="Søk i dokumenter" autocomplete="off"></div>
+  <main class="scroll" id="libMain"></main>
+  <nav class="bar">
+    <button class="btn pri" id="libCam"><svg viewBox="0 0 24 24"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/></svg>Skann</button>
+    <button class="btn" id="libGal"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 16l5-5 5 5 3-3 5 5"/></svg>Importer bilder</button>
+  </nav>
+</section>
+
+<!-- Dokument -->
+<section class="view" id="vDoc" aria-label="Dokument">
+  <header class="top">
+    <button class="ib" data-back aria-label="Tilbake"><svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg></button>
+    <input id="docName" aria-label="Dokumentnavn" autocomplete="off" spellcheck="false">
+    <button class="ib" id="docDel" aria-label="Slett dokumentet"><svg viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg></button>
+  </header>
+  <main class="scroll desk" id="docMain"></main>
+  <nav class="tabs">
+    <button id="dCam"><svg viewBox="0 0 24 24"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/></svg>Kamera</button>
+    <button id="dGal"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 16l5-5 5 5 3-3 5 5"/></svg>Bilder</button>
+    <button id="dTxt"><svg viewBox="0 0 24 24"><path d="M5 5h14M12 5v14M8 19h8"/></svg>Tekst</button>
+    <button id="dShare" class="hot"><svg viewBox="0 0 24 24"><path d="M12 15V3M7 8l5-5 5 5M5 13v7h14v-7"/></svg>Del / lagre</button>
+  </nav>
+</section>
+
+<!-- Kamera -->
+<section class="view cam" id="vCam" aria-label="Kamera">
+  <div class="camstage" id="camStage"><video id="video" playsinline muted autoplay></video><canvas id="ov"></canvas><div id="flash"></div></div>
+  <div class="camtop">
+    <button class="cb" data-back aria-label="Lukk kameraet"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+    <button class="cb" id="torchBtn" hidden aria-pressed="false" aria-label="Lommelykt"><svg viewBox="0 0 24 24"><path d="M13 2L4 14h7l-1 8 9-12h-7z"/></svg></button>
+    <button class="pill" id="autoBtn" aria-pressed="true">Auto</button>
+    <button class="pill" id="modeBtn" aria-pressed="false">Flere sider</button>
+  </div>
+  <p class="camhint" id="camHint">Starter kameraet…</p>
+  <div class="cambot">
+    <button class="cb" id="camGal" aria-label="Velg fra bilder"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 16l5-5 5 5 3-3 5 5"/></svg></button>
+    <button id="shutter" aria-label="Ta bilde"><span></span></button>
+    <button class="done" id="camDone"><img id="camThumb" alt=""><b id="camCount">0</b><span>Ferdig</span></button>
+  </div>
+  <div class="camerr" id="camErr" hidden>
+    <p id="camErrT">Fikk ikke tilgang til kameraet.</p>
+    <button class="btn pri" id="sysCam">Bruk telefonens kamera-app</button>
+  </div>
+</section>
+
+<!-- Redigering -->
+<section class="view ed" id="vEd" aria-label="Rediger side">
+  <div class="edh"><button class="btn ghost" data-back>Avbryt</button><strong id="edT">Juster hjørnene</strong><button class="btn pri" id="next">Neste</button></div>
+  <div class="stage" id="stage"><canvas id="cv"></canvas><canvas id="loupe" width="240" height="240"></canvas><div id="pvBox"></div></div>
+  <div class="tools" id="tCrop">
+    <p class="hint">Dra de gule hjørnene ut til arkets kanter</p>
+    <button class="btn dk" id="auto"><svg viewBox="0 0 24 24"><path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/></svg>Finn kantene</button>
+    <button class="btn dk" id="full"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16"/></svg>Hele bildet</button>
+  </div>
+  <div class="tools" id="tAdj">
+    <p class="hint" id="adjInfo"></p>
+    <div class="chips" id="chips"></div>
+    <button class="btn dk" id="recrop"><svg viewBox="0 0 24 24"><path d="M6 2v16h16M2 6h16v16"/></svg>Beskjær</button>
+    <button class="btn dk" id="rot"><svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7"/></svg>Roter</button>
+  </div>
+</section>
+
+<!-- Tekst -->
+<section class="view" id="vTxt" aria-label="Tekst">
+  <header class="top">
+    <button class="ib" data-back aria-label="Tilbake"><svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg></button>
+    <h2 class="vt">Tekst fra dokumentet</h2>
+  </header>
+  <main class="scroll" id="txtMain"></main>
+  <nav class="bar">
+    <button class="btn" id="tCopy">Kopier</button>
+    <button class="btn" id="tShare">Del tekst</button>
+    <button class="btn" id="tSave">Lagre .txt</button>
+  </nav>
+</section>
+
+<!-- Del / lagre -->
+<div class="modal" id="shareM" role="dialog" aria-modal="true" aria-labelledby="shT">
+  <div class="sheet">
+    <h2 id="shT">Del eller lagre</h2>
+    <div class="seg" role="group" aria-label="Sideformat"><button data-fit="a4">A4-sider</button><button data-fit="fit">Som skannet</button></div>
+    <label class="chk"><input type="checkbox" id="searchable"> Søkbar PDF (leser teksten først)</label>
+    <p class="note" id="shNote"></p>
+    <button class="btn pri wide" id="shPdf">Del som PDF</button>
+    <button class="btn wide" id="shImg">Del som bilder (JPG)</button>
+    <button class="btn wide" id="shSave">Last ned PDF til telefonen</button>
+    <button class="btn ghost2 wide" data-close>Lukk</button>
+  </div>
+</div>
+
+<div class="modal" id="confM" role="dialog" aria-modal="true" aria-labelledby="cfT">
+  <div class="sheet">
+    <h2 id="cfT">Slette dokumentet?</h2>
+    <p class="note" id="cfN">Alle sidene blir slettet fra telefonen. Dette kan ikke angres.</p>
+    <button class="btn danger wide" id="cfYes">Slett</button>
+    <button class="btn ghost2 wide" data-close>Avbryt</button>
+  </div>
+</div>
+
+<input type="file" id="camIn" accept="image/*" capture="environment" hidden>
+<input type="file" id="galIn" accept="image/*" multiple hidden>
+<div id="busy"><div><i></i><span id="busyT">Behandler…</span></div></div>
+<div id="toast" role="status"><span id="toastT"></span><button id="toastB" hidden>Angre</button></div>
+<script type="module" src="app.js"></script>
+</body>
+</html>
