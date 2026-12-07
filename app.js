@@ -1,4 +1,4 @@
-import { mk, toBlob, toCanvas, detectQuad, detect, fallbackQuad, order, convex, warp, process } from './img.js';
+import { mk, toBlob, toCanvas, detectQuad, detect, fallbackQuad, order, convex, warp, process, sharpness } from './img.js';
 import { makePdf } from './pdf.js';
 import { ocrPage } from './ocr.js';
 import * as db from './db.js';
@@ -199,9 +199,8 @@ async function startCam() {
   $('#autoBtn').setAttribute('aria-pressed', String(ls.get('auto', true))); $('#modeBtn').setAttribute('aria-pressed', String(ls.get('batch', false)));
   $('#shutter').style.setProperty('--p', 0);
   if (!navigator.mediaDevices?.getUserMedia || !isSecureContext) { camFail('Kameraet kan bare brukes direkte når appen åpnes via https. Du kan bruke telefonens kamera-app i stedet.'); return; }
-  const hiRes = !('ImageCapture' in window);
   let stream;
-  try { stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: hiRes ? 3840 : 1920 }, height: { ideal: hiRes ? 2160 : 1080 } } }); }
+  try { stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: 3840 }, height: { ideal: 2160 } } }); }
   catch (e) { camFail(e.name === 'NotAllowedError' ? 'Appen har ikke lov til å bruke kameraet. Gi tillatelse i nettleserens innstillinger for denne siden, eller bruk kamera-appen.' : 'Fant ikke noe kamera.'); return; }
   if (top() !== 'cam') { stream.getTracks().forEach(t => t.stop()); return; }
   CAM.stream = stream; CAM.track = stream.getVideoTracks()[0]; video.srcObject = stream;
@@ -209,7 +208,7 @@ async function startCam() {
   const caps = CAM.track.getCapabilities?.() || {};
   $('#torchBtn').hidden = !caps.torch; $('#torchBtn').setAttribute('aria-pressed', 'false');
   if (caps.focusMode?.includes?.('continuous')) CAM.track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }).catch(() => { });
-  CAM.live = CAM.disp = null; CAM.stable = 0; CAM.busy = false; CAM.needChange = false;
+  CAM.live = CAM.disp = null; CAM.stable = 0; CAM.busy = false; CAM.needChange = false; CAM.sharp = []; CAM.focusPt = null;
   detectLoop(); drawLoop();
 }
 function stopCam() {
@@ -229,16 +228,22 @@ function detectLoop() {
     if (mv < .025) { if (!CAM.stable) CAM.stable = now; } else CAM.stable = 0;
     if (mv > .12) CAM.needChange = false; // nytt ark (eller kameraet flyttet)
   } else if (now - CAM.lastSeen > 600) { CAM.live = null; CAM.stable = 0; CAM.needChange = false; }
+  // Skarphet midt i arket, i full oppløsning: venter til fokuset har satt seg før automatisk bilde
+  const ctr = CAM.live ? [CAM.live.reduce((a, p) => a + p[0], 0) / 4 * vw, CAM.live.reduce((a, p) => a + p[1], 0) / 4 * vh] : [vw / 2, vh / 2];
+  const sv = sharpness(video, ctr[0], ctr[1]); CAM.sharp.push([now, sv]); CAM.sharp = CAM.sharp.filter(p => now - p[0] < 2500);
+  const focused = sv >= .82 * Math.max(...CAM.sharp.map(p => p[1])) && CAM.sharp.length >= 4;
   const auto = ls.get('auto', true) && !CAM.needChange, held = CAM.stable ? now - CAM.stable : 0, need = 1200;
   $('#shutter').style.setProperty('--p', auto && CAM.live ? Math.min(1, held / need) : 0);
-  $('#camHint').textContent = !CAM.live ? 'Sikt mot dokumentet' : CAM.needChange ? 'Tatt! Legg på neste ark' : auto ? (held > 250 ? 'Hold stille…' : 'Dokument funnet') : 'Dokument funnet – trykk for å ta bilde';
-  if (auto && CAM.live && held > need && now - CAM.lastShot > 1500) shoot();
+  $('#camHint').textContent = !CAM.live ? 'Sikt mot dokumentet' : CAM.needChange ? 'Tatt! Legg på neste ark' : auto ? (held > need && !focused ? 'Fokuserer…' : held > 250 ? 'Hold stille…' : 'Dokument funnet') : 'Dokument funnet – trykk for å ta bilde';
+  if (auto && CAM.live && held > need && focused && now - CAM.lastShot > 1500) shoot();
 }
 function drawLoop() {
   CAM.raf = requestAnimationFrame(drawLoop);
   const r = ov.getBoundingClientRect(), dpr = window.devicePixelRatio || 1, W = Math.round(r.width * dpr), H = Math.round(r.height * dpr);
   if (ov.width !== W || ov.height !== H) { ov.width = W; ov.height = H; }
   ovx.setTransform(dpr, 0, 0, dpr, 0, 0); ovx.clearRect(0, 0, r.width, r.height);
+  const fp = CAM.focusPt, age = fp ? performance.now() - fp.t : 1e9;
+  if (age < 900) { ovx.globalAlpha = 1 - age / 900; ovx.strokeStyle = '#ffe14d'; ovx.lineWidth = 2; ovx.beginPath(); ovx.arc(fp.x, fp.y, 34 - age / 60, 0, 7); ovx.stroke(); ovx.globalAlpha = 1; }
   const t = CAM.live, vw = video.videoWidth, vh = video.videoHeight; if (!t || !vw) { CAM.disp = null; return; }
   CAM.disp = CAM.disp ? CAM.disp.map((p, i) => [p[0] + (t[i][0] - p[0]) * .35, p[1] + (t[i][1] - p[1]) * .35]) : t.map(p => [...p]);
   const s = Math.max(r.width / vw, r.height / vh), ox = (r.width - vw * s) / 2, oy = (r.height - vh * s) / 2;
@@ -258,8 +263,8 @@ async function shoot() {
   const fl = $('#flash'); fl.classList.add('on'); requestAnimationFrame(() => requestAnimationFrame(() => fl.classList.remove('on')));
   navigator.vibrate?.(30);
   let img = null;
-  try { if ('ImageCapture' in window && CAM.track) img = await toCanvas(await new ImageCapture(CAM.track).takePhoto(), 3000); } catch (e) { img = null; }
-  if (!img) { const vw = video.videoWidth, vh = video.videoHeight, k = Math.min(1, 3000 / Math.max(vw, vh)); img = mk(vw * k, vh * k); img.getContext('2d').drawImage(video, 0, 0, img.width, img.height); }
+  try { if ('ImageCapture' in window && CAM.track) img = await toCanvas(await takePhotoMax(), 4000); } catch (e) { img = null; }
+  if (!img) img = await bestFrame(live);
   let q = detectQuad(img);
   if (!q && live) { const va = video.videoWidth / video.videoHeight, ia = img.width / img.height; if (Math.abs(va - ia) / ia < .03) q = live.map(p => [p[0] * img.width, p[1] * img.height]); }
   const c = { id: null, img, corners: q || fallbackQuad(img.width, img.height), filter: ls.get('filter', 'magic'), rot: 0 };
@@ -270,6 +275,37 @@ async function shoot() {
   CAM.queue = CAM.queue.then(async () => { const rec = await commitPage(doc, c); if (top() === 'cam') $('#camThumb').src = urlOf(rec.out); })
     .catch(e => { console.error(e); toast('Kunne ikke behandle bildet'); });
 }
+// Fotografi i kameraets fulle oppløsning (ikke bare videobildet)
+async function takePhotoMax() {
+  const ic = new ImageCapture(CAM.track); let opt;
+  try { const pc = await ic.getPhotoCapabilities(); if (pc.imageWidth?.max) opt = { imageWidth: pc.imageWidth.max, imageHeight: pc.imageHeight.max }; } catch (e) { }
+  try { return await ic.takePhoto(opt); } catch (e) { return await ic.takePhoto(); }
+}
+// Uten fotofunksjon: tar fire videobilder og beholder det skarpeste
+async function bestFrame(live) {
+  const vw = video.videoWidth, vh = video.videoHeight, k = Math.min(1, 4000 / Math.max(vw, vh));
+  const cx = live ? live.reduce((a, p) => a + p[0], 0) / 4 * vw : vw / 2, cy = live ? live.reduce((a, p) => a + p[1], 0) / 4 * vh : vh / 2;
+  let best = null, bv = -1;
+  for (let i = 0; i < 4; i++) {
+    if (i) await new Promise(r => setTimeout(r, 90));
+    const sv = sharpness(video, cx, cy); if (sv <= bv) continue;
+    const c = mk(vw * k, vh * k); c.getContext('2d').drawImage(video, 0, 0, c.width, c.height); best = c; bv = sv;
+  }
+  return best;
+}
+// Trykk på bildet for å fokusere der
+ov.addEventListener('pointerdown', e => {
+  if (!CAM.track) return; const r = ov.getBoundingClientRect(), vw = video.videoWidth, vh = video.videoHeight; if (!vw) return;
+  const s = Math.max(r.width / vw, r.height / vh), px = e.clientX - r.left, py = e.clientY - r.top;
+  const x = clamp01((px - (r.width - vw * s) / 2) / (vw * s)), y = clamp01((py - (r.height - vh * s) / 2) / (vh * s));
+  CAM.focusPt = { x: px, y: py, t: performance.now() }; CAM.sharp = []; CAM.stable = 0;
+  const caps = CAM.track.getCapabilities?.() || {}, adv = {};
+  if ('pointsOfInterest' in caps || navigator.mediaDevices.getSupportedConstraints?.().pointsOfInterest) adv.pointsOfInterest = [{ x, y }];
+  if (caps.focusMode?.includes?.('single-shot')) adv.focusMode = 'single-shot';
+  if (Object.keys(adv).length) CAM.track.applyConstraints({ advanced: [adv] }).catch(() => { });
+  setTimeout(() => { if (CAM.track && caps.focusMode?.includes?.('continuous')) CAM.track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }).catch(() => { }); }, 3000);
+});
+const clamp01 = v => v < 0 ? 0 : v > 1 ? 1 : v;
 $('#shutter').onclick = shoot;
 $('#autoBtn').onclick = e => { const v = !ls.get('auto', true); ls.set('auto', v); e.currentTarget.setAttribute('aria-pressed', String(v)); CAM.stable = 0; };
 $('#modeBtn').onclick = e => { const v = !ls.get('batch', false); ls.set('batch', v); e.currentTarget.setAttribute('aria-pressed', String(v)); toast(v ? 'Flere sider: bildene legges rett i dokumentet' : 'Én side: du justerer hjørnene etter hvert bilde'); };
@@ -328,7 +364,7 @@ async function preview() {
   try {
     const { canvas, info } = process(c.warped, c.filter, c.rot, c.info); c.info = info;
     if (S.cur === c) $('#pvBox').replaceChildren(canvas);
-    const desc = FILTERS.find(f => f[0] === c.filter)[2], a = Math.abs(info.angle) >= .3 ? ` · teksten rettet opp ${nb(Math.abs(info.angle).toFixed(1))}°` : '';
+    const desc = FILTERS.find(f => f[0] === c.filter)[2], a = info.model && info.model.bend >= .6 ? ' · buede linjer rettet ut' : Math.abs(info.angle) >= .3 ? ` · teksten rettet opp ${nb(Math.abs(info.angle).toFixed(1))}°` : '';
     $('#adjInfo').textContent = desc + a;
   } catch (e) { console.error(e); toast('Kunne ikke behandle siden'); } finally { unbusy(); }
 }

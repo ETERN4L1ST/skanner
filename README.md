@@ -4,7 +4,9 @@ Skanner-app for telefonen (PWA). Den installeres fra nettleseren og virker uten 
 
 - Live kamera med gul ramme rundt arket og automatisk bildetaking
 - Retter opp perspektivet med riktig sideforhold (regner ut kameraets brennvidde)
-- Måler tekststørrelse og skjevhet, retter opp teksten og gjør den skarp («Tekst»-filteret)
+- Venter til kameraet har fokusert før det tar bildet, bruker kameraets fulle oppløsning, trykk på bildet for å fokusere
+- Retter ut buede linjer (bokside som bøyer seg mot innbindingen) og fjerner mørke kanter
+- Måler tekststørrelse og skjevhet, retter opp teksten og gjør den skarp («Forbedret» og «Tekst»)
 - Tekstgjenkjenning (OCR, norsk + engelsk) med Tesseract.js – søkbar PDF og søk i alle dokumenter
 - Alt lagres lokalt på telefonen (IndexedDB)
 - Del som PDF, bilder eller tekst gjennom andre apper (e-post, Messenger, Drive …)

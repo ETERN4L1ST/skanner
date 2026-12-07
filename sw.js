@@ -1,5 +1,5 @@
 // Service worker: gjør at appen starter og virker uten nett. Viser lagret versjon med en gang og henter oppdatering i bakgrunnen.
-const VERSION = 'v1';
+const VERSION = 'v2';
 const CACHE = 'lommeskanner-' + VERSION;
 const SHELL = ['./', './index.html', './app.css', './app.js', './img.js', './pdf.js', './ocr.js', './db.js', './sample.js', './manifest.webmanifest',
   './icons/icon-192.png', './icons/icon-512.png', './icons/icon-maskable-512.png', './icons/apple-touch-icon.png'];
