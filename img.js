@@ -255,7 +255,7 @@ function normalize(src) {
 export function analyze(src) {
   const W = src.width, H = src.height, k = Math.min(1, 1400 / Math.max(W, H)), s = mk(W * k, H * k);
   s.getContext('2d').drawImage(src, 0, 0, s.width, s.height);
-  const w = s.width, h = s.height, n = w * h, trim = edgeTrim(g2d(s).getImageData(0, 0, w, h).data, w, h);
+  const w = s.width, h = s.height, n = w * h, raw = g2d(s).getImageData(0, 0, w, h).data, trim = edgeTrim(raw, w, h);
   const d = normalize(s).data, m = new Uint8Array(n), Lm = new Uint8Array(n), hist = new Array(256).fill(0); let dark = 0;
   for (let i = 0; i < n; i++) { const l = .299 * d[i * 4] + .587 * d[i * 4 + 1] + .114 * d[i * 4 + 2]; Lm[i] = l; hist[Lm[i]]++; }
   // Terskel fra bildet selv (Otsu): uskarpe bokstaver er lysere og ville ellers falle fra hverandre
@@ -284,10 +284,182 @@ export function analyze(src) {
   const blobs = [];
   for (let L = 1; L < stats.length; L++) {
     const s2 = stats[L], bw = s2.x1 - s2.x0 + 1, bh = s2.y1 - s2.y0 + 1;
-    if (s2.count >= 4 && bh >= ch * .55 && bh <= ch * 2.6 && bw < w / 3) blobs.push(s2);
+    if (s2.count >= 4 && !s2.border && bh >= ch * .55 && bh <= ch * 2.6 && bw < w / 3) blobs.push(s2);
   }
-  const lines = textLines(blobs, ch), model = fitSheet(lines, ch, w, h);
-  return { charH: ch / k, angle, words: glyphs.length, model, trim, lines: lines.length };
+  const lines = mergeLines(textLines(blobs, ch), ch), model = fitField(lines, ch, w, h);
+  const B = textBox(lines, glyphs, ch, w, h), cut = B ? dirtyCut(raw, w, h, B, ch) : null;
+  const box = B && { x0: B.x0 / w, y0: B.y0 / h, x1: (B.x1 + 1) / w, y1: (B.y1 + 1) / h };
+  return { charH: ch / k, angle, words: glyphs.length, model, trim, cut, box, lines: lines.length, blur: B ? blurCheck(raw, w, h, B, ch) : null };
+}
+// Sammenligner skarpheten i ulike deler av teksten (kantstyrke delt på kontrast, målt i forhold til bokstavstørrelsen).
+// Uskarphet kan ikke rettes i ettertid, så appen sier fra når en del av siden er tydelig uskarpere enn resten.
+function blurCheck(raw, w, h, B, ch) {
+  const st = Math.max(1, Math.round(ch / 12)), C = 3, Rn = 6, bw = (B.x1 - B.x0) / C, bh = (B.y1 - B.y0) / Rn, R = [];
+  const L = i => .299 * raw[i * 4] + .587 * raw[i * 4 + 1] + .114 * raw[i * 4 + 2];
+  for (let r = 0; r < Rn; r++) for (let c = 0; c < C; c++) {
+    const x0 = Math.max(st, Math.round(B.x0 + c * bw)), x1 = Math.min(w - st, Math.round(B.x0 + (c + 1) * bw)), y0 = Math.max(st, Math.round(B.y0 + r * bh)), y1 = Math.min(h - st, Math.round(B.y0 + (r + 1) * bh));
+    let s = 0, s2 = 0, g = 0, n = 0;
+    for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) { const i = y * w + x, v = L(i); s += v; s2 += v * v; g += Math.abs(L(i + st) - L(i - st)) + Math.abs(L(i + st * w) - L(i - st * w)); n++; }
+    if (n < 100) continue; const sd = Math.sqrt(Math.max(0, s2 / n - (s / n) ** 2)); if (sd < 20) continue;
+    R.push({ v: g / n / 2 / sd, r, c });
+  }
+  if (R.length < 6) return null;
+  const vs = R.map(q => q.v).sort((a, b) => a - b), med = vs[vs.length >> 1], worst = R.reduce((a, b) => b.v < a.v ? b : a);
+  // Minst to felt må være uskarpe (ekte uskarphet rammer et område, ikke én rute med annen skrift)
+  const soft = R.filter(q => q.v < .75 * med).length;
+  return { ratio: Math.round(worst.v / med * 100) / 100, bad: worst.v < .7 * med && soft >= 2, where: worst.r <= 1 ? 'top' : worst.r >= Rn - 2 ? 'bottom' : 'mid' };
+}
+// Slår sammen biter av samme tekstlinje (kjeden brytes lett ved store ordmellomrom eller uskarpe bokstaver).
+function mergeLines(lines, ch) {
+  const trend = (c, tail) => {
+    const s = tail ? c.slice(-8) : c.slice(0, 8), X = s.map(b => (b.x0 + b.x1) / 2), Y = s.map(b => b.cy), x0 = X[0];
+    const p = X.length >= 3 && X[X.length - 1] - x0 > ch ? polyFit(X.map(x => x - x0), Y, 1) : null, m = Y.reduce((a, b) => a + b, 0) / Y.length;
+    return x => p ? p[0] + p[1] * (x - x0) : m;
+  };
+  let L = lines;
+  for (let round = 0; round < 6; round++) {
+    const E = L.map(c => ({ c, x0: c[0].x0, x1: c[c.length - 1].x1, fe: trend(c, true), fs: trend(c, false) })), pairs = [];
+    for (const a of E) for (const b of E) {
+      if (a === b) continue; const gap = b.x0 - a.x1; if (gap < -.5 * ch || gap > 4 * ch) continue;
+      const xm = (a.x1 + b.x0) / 2, dy = Math.abs(a.fe(xm) - b.fs(xm)); if (dy > .4 * ch) continue;
+      pairs.push([gap + 4 * dy, a, b]);
+    }
+    if (!pairs.length) break;
+    pairs.sort((p, q) => p[0] - q[0]); const usedB = new Set(), next = new Map();
+    for (const [, a, b] of pairs) { if (next.has(a) || usedB.has(b)) continue; usedB.add(b); next.set(a, b); }
+    const hasPrev = new Set(next.values()), out = [];
+    for (const a of E) { if (hasPrev.has(a)) continue; let c = [], e = a; while (e) { c = c.concat(e.c); e = next.get(e); } out.push(c); }
+    L = out;
+  }
+  return L;
+}
+// Robust, lokal kurve for én tekstlinje: høyden (y) ved hver gitterkolonne, NaN der linjen ikke når.
+function lineCurve(L, K, cw, ch) {
+  const P = L.map(b => [(b.x0 + b.x1) / 2, b.cy]).sort((a, b) => a[0] - b[0]), lo = P[0][0], hi = P[P.length - 1][0], hw = Math.max(2.5 * ch, cw * 1.25);
+  const Y = new Float32Array(K).fill(NaN);
+  for (let k = 0; k < K; k++) {
+    const xk = (k + .5) * cw; if (xk < lo - cw * .5 || xk > hi + cw * .5) continue;
+    const pts = []; for (const p of P) { const d = Math.abs(p[0] - xk); if (d < hw) pts.push([p[0] - xk, p[1], (1 - (d / hw) ** 3) ** 3]); }
+    if (pts.length < 3) continue;
+    let a = 0, b = 0;
+    for (let it = 0; it < 2; it++) {
+      let sw = 0, sx = 0, sy = 0, sxx = 0, sxy = 0;
+      for (const [x, y, wt] of pts) { sw += wt; sx += wt * x; sy += wt * y; sxx += wt * x * x; sxy += wt * x * y; }
+      if (sw < 1e-6) break; const den = sw * sxx - sx * sx; b = Math.abs(den) > 1e-9 ? (sw * sxy - sx * sy) / den : 0; a = (sy - b * sx) / sw;
+      const r = pts.map(([x, y]) => Math.abs(y - a - b * x)).sort((p, q) => p - q), s = Math.max(.3 * ch, 4 * r[r.length >> 1]);
+      for (const p of pts) { const e = Math.abs(p[1] - a - b * p[0]); p[2] *= e < s ? (1 - (e / s) ** 2) ** 2 : 0; }
+    }
+    Y[k] = a;
+  }
+  // Hele linjen må passe til kurven, ellers er den feil satt sammen
+  let rr = 0, rn = 0;
+  for (const [x, y] of P) { const g = clamp(x / cw - .5, 0, K - 1), k0 = Math.min(K - 2, g | 0), t = g - k0, y0 = Y[k0], y1 = Y[k0 + 1], v = isNaN(y0) ? y1 : isNaN(y1) ? y0 : y0 + (y1 - y0) * t; if (isNaN(v)) continue; rr += (Math.min(Math.abs(v - y), ch)) ** 2; rn++; }
+  return rn >= 5 && Math.sqrt(rr / rn) < .32 * ch ? Y : null;
+}
+const atCol = (Y, g) => { const K = Y.length; g = clamp(g, 0, K - 1); const k0 = Math.min(K - 2, g | 0), t = g - k0, a = Y[k0], b = Y[k0 + 1]; return isNaN(a) || isNaN(b) ? (t < .5 ? a : b) : a + (b - a) * t; };
+// Gitter med hvor mye hver kolonne må flyttes opp/ned (D) som funksjon av rett høyde (v), bygget fra punktene i S[k] = [[v, D], …].
+function buildGrid(S, K, R, h, cw) {
+  const G = new Float32Array(K * R), has = new Uint8Array(K), med = a => { const s = [...a].sort((p, q) => p - q); return s[s.length >> 1]; };
+  for (let k = 0; k < K; k++) {
+    const s = S[k]; if (s.length < 3) continue; s.sort((a, b) => a[0] - b[0]);
+    const V = s.map(p => p[0]), D = s.map((p, i) => med(s.slice(Math.max(0, i - 2), i + 3).map(q => q[1]))), n = V.length;
+    const f = polyFit(V.map(v => v / h), D, 1), sl = f ? clamp(f[1] / h, -.25, .25) : 0;
+    let i = 0;
+    for (let j = 0; j < R; j++) {
+      const v = (j + .5) * h / R; let d;
+      if (v <= V[0]) d = D[0] + sl * (v - V[0]); else if (v >= V[n - 1]) d = D[n - 1] + sl * (v - V[n - 1]);
+      else { while (i < n - 2 && V[i + 1] < v) i++; const t = (v - V[i]) / ((V[i + 1] - V[i]) || 1); d = D[i] + (D[i + 1] - D[i]) * t; }
+      G[j * K + k] = d;
+    }
+    has[k] = 1;
+  }
+  const ks = []; for (let k = 0; k < K; k++) if (has[k]) ks.push(k);
+  if (ks.length < K * .3) return null;
+  // Kolonner uten tekst (margene): fylles inn mellom tekstkolonner, og fortsetter med kantens helning utenfor (høyst 45°)
+  for (let k = 0; k < K; k++) {
+    if (has[k]) continue; let a = -1, b = -1; for (const q of ks) { if (q < k) a = q; else if (b < 0) b = q; }
+    for (let j = 0; j < R; j++) {
+      const r = j * K;
+      if (a >= 0 && b >= 0) G[r + k] = G[r + a] + (G[r + b] - G[r + a]) * (k - a) / (b - a);
+      else { const e = a >= 0 ? a : b, e2 = a >= 0 ? ks[Math.max(0, ks.length - 4)] : ks[Math.min(ks.length - 1, 3)], d = e === e2 ? 0 : (G[r + e] - G[r + e2]) / (e - e2); G[r + k] = G[r + e] + clamp(d, -cw, cw) * (k - e); }
+    }
+  }
+  // Utjevning
+  for (let it = 0; it < 2; it++) {
+    const T = new Float32Array(G);
+    for (let j = 0; j < R; j++) for (let k = 0; k < K; k++) { const r = j * K; G[r + k] = (2 * T[r + k] + T[r + Math.max(0, k - 1)] + T[r + Math.min(K - 1, k + 1)]) / 4; }
+    T.set(G);
+    for (let j = 0; j < R; j++) for (let k = 0; k < K; k++) G[j * K + k] = (2 * T[j * K + k] + T[Math.max(0, j - 1) * K + k] + T[Math.min(R - 1, j + 1) * K + k]) / 4;
+  }
+  return G;
+}
+const gridRow = (G, K, R, k, v, h) => { const g = clamp(v / h * R - .5, 0, R - 1), j0 = Math.min(R - 2, g | 0), t = g - j0; return G[j0 * K + k] * (1 - t) + G[(j0 + 1) * K + k] * t; };
+// Følger hver tekstlinje og lager et jevnt forskyvningsfelt som gjør dem rette (klarer også skarp bøy inn mot bokryggen).
+function fitField(lines, ch, w, h) {
+  const K = 40, R = 56, cw = w / K, gc = w / 2 / cw - .5, S = Array.from({ length: K }, () => []), frag = [];
+  let used = 0;
+  for (const L of lines) {
+    if (L.length < 6 || L[L.length - 1].x1 - L[0].x0 < w * .12) continue;
+    const Y = lineCurve(L, K, cw, ch); if (!Y) continue;
+    const vc = atCol(Y, gc);
+    if (isNaN(vc)) { frag.push(Y); continue; }
+    for (let k = 0; k < K; k++) if (!isNaN(Y[k])) S[k].push([vc, Y[k] - vc]);
+    used++;
+  }
+  if (used < 4) return null;
+  let G = buildGrid(S, K, R, h, cw); if (!G) return null;
+  // Linjebiter som ikke når midten: finner hvilken rett linje de hører til ut fra feltet
+  if (frag.length) {
+    for (const Y of frag) {
+      let v = 0, n = 0; for (let k = 0; k < K; k++) if (!isNaN(Y[k])) { v += Y[k]; n++; } v /= n;
+      for (let it = 0; it < 4; it++) { let s = 0; for (let k = 0; k < K; k++) if (!isNaN(Y[k])) s += Y[k] - gridRow(G, K, R, k, v, h); v = s / n; }
+      for (let k = 0; k < K; k++) if (!isNaN(Y[k])) S[k].push([v, Y[k] - v]);
+    }
+    G = buildGrid(S, K, R, h, cw); if (!G) return null;
+  }
+  let rr = 0, rn = 0, maxD = 0, vmin = h, vmax = 0;
+  for (let k = 0; k < K; k++) for (const [v, d] of S[k]) { rr += Math.min(ch, Math.abs(gridRow(G, K, R, k, v, h) - d)) ** 2; rn++; maxD = Math.max(maxD, Math.abs(d)); vmin = Math.min(vmin, v); vmax = Math.max(vmax, v); }
+  if (!rn || Math.sqrt(rr / rn) > .45 * ch || maxD > h * .15 || vmax - vmin < h * .2) return null;
+  for (let i = 0; i < G.length; i++) G[i] /= h;
+  return { G, K, R, bend: maxD / ch, lines: used + frag.length }; // bend: hvor mye linjene bøyde seg, målt i bokstavhøyder
+}
+// Tekstområdet: alle sikre tekstlinjer, pluss små tegn like ved (sidetall, fotnotetegn).
+function textBox(lines, glyphs, ch, w, h) {
+  const good = lines.filter(L => L.length >= 5 && L[L.length - 1].x1 - L[0].x0 >= 5 * ch);
+  if (good.length < 5) return null;
+  let x0 = w, y0 = h, x1 = 0, y1 = 0;
+  for (const L of good) for (const b of L) { x0 = Math.min(x0, b.x0); x1 = Math.max(x1, b.x1); y0 = Math.min(y0, b.y0); y1 = Math.max(y1, b.y1); }
+  // Vokser med bokstavstore tegn i nærheten (topptekst, sidetall), men ikke med noe som når bildekanten
+  const c0 = glyphs.filter(g => !g.border && g.y1 - g.y0 >= .4 * ch && g.y1 - g.y0 <= 2.5 * ch && g.x1 - g.x0 <= 8 * ch), cy = g => (g.y0 + g.y1) / 2;
+  c0.sort((a, b) => cy(a) - cy(b));
+  // Bare tegn med minst to naboer på samme linje (ord), ikke enkeltprikker i skygger og bokkanter
+  const sm = c0.filter((g, i) => {
+    let nb = 0;
+    for (let j = i - 1; j >= 0 && cy(g) - cy(c0[j]) < .6 * ch; j--) if (c0[j].x0 - g.x1 < 1.5 * ch && g.x0 - c0[j].x1 < 1.5 * ch) nb++;
+    for (let j = i + 1; j < c0.length && cy(c0[j]) - cy(g) < .6 * ch; j++) if (c0[j].x0 - g.x1 < 1.5 * ch && g.x0 - c0[j].x1 < 1.5 * ch) nb++;
+    return nb >= 2;
+  });
+  for (let it = 0; it < 3; it++) {
+    const m = 8 * ch, X0 = x0 - m, X1 = x1 + m, Y0 = y0 - m, Y1 = y1 + m; let grew = false;
+    for (const g of sm) if (g.x1 >= X0 && g.x0 <= X1 && g.y1 >= Y0 && g.y0 <= Y1 && (g.x0 < x0 || g.x1 > x1 || g.y0 < y0 || g.y1 > y1)) { x0 = Math.min(x0, g.x0); x1 = Math.max(x1, g.x1); y0 = Math.min(y0, g.y0); y1 = Math.max(y1, g.y1); grew = true; }
+    if (!grew) break;
+  }
+  if ((x1 - x0) * (y1 - y0) < w * h * .08) return null;
+  return { x0, y0, x1, y1 };
+}
+// Skjærer bort grå/mørke felt utenfor tekstområdet (skygge, bokkant, nabosiden, bordet). Rene, hvite marger beholdes.
+function dirtyCut(raw, w, h, B, ch) {
+  const L = (x, y) => { const i = (y * w + x) * 4; return .299 * raw[i] + .587 * raw[i + 1] + .114 * raw[i + 2]; }, vals = [];
+  for (let y = B.y0; y <= B.y1; y += 3) for (let x = B.x0; x <= B.x1; x += 3) vals.push(L(x, y));
+  vals.sort((a, b) => a - b);
+  const thr = vals[Math.floor(vals.length * .9)] * .86, M = Math.max(5 * ch, .035 * Math.max(w, h)), out = { l: 0, r: 0, t: 0, b: 0 };
+  const colDark = x => { let s = 0, n = 0; for (let y = B.y0; y <= B.y1; y += 2) { s += L(x, y); n++; } return s / n < thr; };
+  const rowDark = y => { let s = 0, n = 0; for (let x = B.x0; x <= B.x1; x += 2) { s += L(x, y); n++; } return s / n < thr; };
+  let e = Math.floor(B.x0 - M); for (let x = 0; x < e; x++) if (colDark(x)) { out.l = e / w; break; }
+  e = Math.ceil(B.x1 + M); for (let x = w - 1; x > e; x--) if (colDark(x)) { out.r = (w - e) / w; break; }
+  e = Math.floor(B.y0 - M); for (let y = 0; y < e; y++) if (rowDark(y)) { out.t = e / h; break; }
+  e = Math.ceil(B.y1 + M); for (let y = h - 1; y > e; y--) if (rowDark(y)) { out.b = (h - e) / h; break; }
+  return out;
 }
 function textLines(blobs, ch) {
   const G = blobs.map((b, i) => ({ i, x0: b.x0, x1: b.x1, y0: b.y0, y1: b.y1, cy: (b.y0 + b.y1) / 2, h: b.y1 - b.y0 + 1 }));
@@ -317,57 +489,26 @@ function polyFit(X, Y, deg) {
   for (let i = 0; i < X.length; i++) { const p = []; for (let j = 0; j < m; j++) p.push(X[i] ** j); for (let r = 0; r < m; r++) { b[r] += p[r] * Y[i]; for (let c = 0; c < m; c++) A[r][c] += p[r] * p[c]; } }
   const s = solve(A, b); return s.every(Number.isFinite) ? s : null;
 }
-const polyVal = (c, x) => { let s = 0, p = 1; for (const a of c) { s += a * p; p *= x; } return s; };
-// Tilpasser en jevn bueflate til tekstlinjene: hvor mye hver piksel må flyttes opp/ned for at linjene skal bli rette.
-function fitSheet(lines, ch, w, h) {
-  const xc = w / 2, rows = [], tg = []; let xmin = 0, xmax = 0, vmin = 1, vmax = -1, used = 0;
-  for (const L of lines) {
-    const xs = L.map(b => (b.x0 + b.x1) / 2), ys = L.map(b => b.cy), lo = Math.min(...xs), hi = Math.max(...xs);
-    if (hi - lo < w * .2 || xc < lo - w * .12 || xc > hi + w * .12) continue;
-    const deg = hi - lo > w * .4 ? 2 : 1; let idx = xs.map((_, i) => i), c = null;
-    for (let it = 0; it < 3; it++) {
-      c = polyFit(idx.map(i => (xs[i] - xc) / w), idx.map(i => ys[i]), deg); if (!c) break;
-      const keep = idx.filter(i => Math.abs(polyVal(c, (xs[i] - xc) / w) - ys[i]) < Math.max(.3 * ch, 1));
-      if (keep.length === idx.length || keep.length < 5) break; idx = keep;
-    }
-    if (!c || idx.length < 5) continue;
-    let rr = 0; for (const i of idx) rr += (polyVal(c, (xs[i] - xc) / w) - ys[i]) ** 2;
-    if (Math.sqrt(rr / idx.length) > .3 * ch) continue;
-    const V = c[0] / h - .5;
-    for (let t = 0; t <= 10; t++) { const X = (lo + (hi - lo) * t / 10 - xc) / w; rows.push([X, V]); tg.push((polyVal(c, X) - c[0]) / h); xmin = Math.min(xmin, X); xmax = Math.max(xmax, X); }
-    vmin = Math.min(vmin, V); vmax = Math.max(vmax, V); used++;
-  }
-  if (used < 4 || vmax - vmin < .2) return null;
-  const basis = (X, V) => { const r = []; for (let j = 1; j <= 3; j++) for (let k = 0; k <= 2; k++) r.push(X ** j * V ** k); return r; };
-  const A = Array.from({ length: 9 }, () => new Array(9).fill(0)), b = new Array(9).fill(0);
-  rows.forEach(([X, V], i) => { const p = basis(X, V); for (let r = 0; r < 9; r++) { b[r] += p[r] * tg[i]; for (let q = 0; q < 9; q++) A[r][q] += p[r] * p[q]; } });
-  for (let r = 0; r < 9; r++) A[r][r] += 1e-9;
-  const c = solve(A, b); if (!c.every(Number.isFinite)) return null;
-  let res = 0; rows.forEach(([X, V], i) => { const p = basis(X, V); res += (p.reduce((s, v, j) => s + v * c[j], 0) - tg[i]) ** 2; });
-  if (Math.sqrt(res / rows.length) * h > .35 * ch) return null;
-  const M = { c, xmin, xmax, vmin: vmin - .06, vmax: vmax + .06 }; let maxPx = 0;
-  for (let i = 0; i <= 10; i++) for (let j = 0; j <= 10; j++) maxPx = Math.max(maxPx, Math.abs(sheetD(M, xmin + (xmax - xmin) * i / 10, M.vmin + (M.vmax - M.vmin) * j / 10)) * h);
-  if (maxPx > h * .12) return null;
-  M.bend = maxPx / ch; // hvor mye linjene bøyde seg, målt i bokstavhøyder
-  return M;
+// Flytter hver kolonne opp/ned etter forskyvningsfeltet slik at tekstlinjene blir rette. Flere felt (runde 1, runde 2) settes sammen til én omsampling.
+function fieldAt(M, fx, fy) {
+  const K = M.K, R = M.R, G = M.G, gx = clamp(fx * K - .5, 0, K - 1), gy = clamp(fy * R - .5, 0, R - 1);
+  const x0 = Math.min(K - 2, gx | 0), y0 = Math.min(R - 2, gy | 0), tx = gx - x0, ty = gy - y0, i = y0 * K + x0;
+  return (G[i] * (1 - tx) + G[i + 1] * tx) * (1 - ty) + (G[i + K] * (1 - tx) + G[i + K + 1] * tx) * ty;
 }
-function sheetD(M, X, V) {
-  X = clamp(X, M.xmin, M.xmax); V = clamp(V, M.vmin, M.vmax); const c = M.c;
-  return (c[0] + c[1] * V + c[2] * V * V) * X + (c[3] + c[4] * V + c[5] * V * V) * X * X + (c[6] + c[7] * V + c[8] * V * V) * X * X * X;
-}
-// Flytter hver kolonne opp/ned etter bueflaten slik at tekstlinjene blir rette.
-function dewarp(src, M) {
+function dewarp(src, models) {
   const W = src.width, H = src.height, sd = g2d(src).getImageData(0, 0, W, H).data, out = mk(W, H), ox = out.getContext('2d'), od = ox.createImageData(W, H), o = od.data;
-  const X = new Float32Array(W), X2 = new Float32Array(W), X3 = new Float32Array(W), E = new Float32Array(W), c = M.c;
-  // Utenfor tekstområdet fortsetter flaten rett ut (samme helning som ved kanten av teksten)
-  for (let u = 0; u < W; u++) { const x0 = (u + .5 - W / 2) / W, x = clamp(x0, M.xmin, M.xmax); X[u] = x; X2[u] = x * x; X3[u] = x * x * x; E[u] = x0 - x; }
-  for (let v = 0; v < H; v++) {
-    const V = clamp((v + .5) / H - .5, M.vmin, M.vmax), a1 = (c[0] + c[1] * V + c[2] * V * V) * H, a2 = (c[3] + c[4] * V + c[5] * V * V) * H, a3 = (c[6] + c[7] * V + c[8] * V * V) * H;
-    for (let u = 0; u < W; u++) {
-      let y = v + a1 * X[u] + a2 * X2[u] + a3 * X3[u] + (E[u] ? E[u] * (a1 + 2 * a2 * X[u] + 3 * a3 * X2[u]) : 0); y = y < 0 ? 0 : y > H - 1.001 ? H - 1.001 : y;
-      const y0 = y | 0, f = y - y0, i = (y0 * W + u) * 4, j = i + W * 4, p = (v * W + u) * 4;
-      o[p] = sd[i] + (sd[j] - sd[i]) * f; o[p + 1] = sd[i + 1] + (sd[j + 1] - sd[i + 1]) * f; o[p + 2] = sd[i + 2] + (sd[j + 2] - sd[i + 2]) * f; o[p + 3] = 255;
-    }
+  // Ferdig interpolert per bildekolonne (R verdier hver), så hver piksel bare trenger én interpolasjon i høyden
+  const ms = [...models].reverse().map(M => {
+    const C = new Float32Array(W * M.R);
+    for (let u = 0; u < W; u++) for (let j = 0; j < M.R; j++) C[u * M.R + j] = fieldAt(M, (u + .5) / W, (j + .5) / M.R) * H;
+    return { C, R: M.R };
+  });
+  for (let v = 0; v < H; v++) for (let u = 0; u < W; u++) {
+    let y = v + .5;
+    for (const { C, R } of ms) { let g = y / H * R - .5; g = g < 0 ? 0 : g > R - 1 ? R - 1 : g; const j0 = g < R - 1 ? g | 0 : R - 2, t = g - j0, q = u * R + j0; y += C[q] + (C[q + 1] - C[q]) * t; }
+    y -= .5; y = y < 0 ? 0 : y > H - 1.001 ? H - 1.001 : y;
+    const y0 = y | 0, f = y - y0, i = (y0 * W + u) * 4, j = i + W * 4, p = (v * W + u) * 4;
+    o[p] = sd[i] + (sd[j] - sd[i]) * f; o[p + 1] = sd[i + 1] + (sd[j + 1] - sd[i + 1]) * f; o[p + 2] = sd[i + 2] + (sd[j + 2] - sd[i + 2]) * f; o[p + 3] = 255;
   }
   ox.putImageData(od, 0, 0); return out;
 }
@@ -457,12 +598,33 @@ function despeckle(out, W, H, minA) {
   for (let i = 0; i < lab.length; i++) if (lab[i] && kill[lab[i]]) out[i] = 255;
 }
 // Lager ferdig side. info (fra analyze) kan gjenbrukes mellom filterbytter.
+// Retter ut buede linjer (inkluderer skjevhet) i to runder: runde 2 måler det som er igjen etter runde 1.
+function geometry(src, info) {
+  const m1 = info.model && info.model.bend >= .6 ? info.model : null; let c = src;
+  if (m1) c = dewarp(src, [m1]); else if (Math.abs(info.angle) >= .3) c = rotateFine(src, -info.angle * Math.PI / 180);
+  if (!info.post) info.post = analyze(c);
+  const m2 = info.post.model && info.post.model.bend >= .6 ? info.post.model : null;
+  if (m2) c = m1 ? dewarp(src, [m1, m2]) : dewarp(c, [m2]);
+  return c;
+}
+// Gjør alt utenfor tekstområdet (pluss en marg) hvitt, med myk overgang: fjerner grå skygger og bokkanter i margen.
+function whiten(d, W, H, box, ch) {
+  const m = 2 * ch, f = Math.max(2, ch), X0 = box.x0 * W - m, X1 = box.x1 * W + m, Y0 = box.y0 * H - m, Y1 = box.y1 * H + m;
+  for (let y = 0; y < H; y++) {
+    const dy = Math.max(Y0 - y, 0, y - Y1);
+    for (let x = 0; x < W; x++) {
+      const dx = Math.max(X0 - x, 0, x - X1); if (!dx && !dy) continue;
+      const a = Math.min(1, Math.hypot(dx, dy) / f), p = (y * W + x) * 4;
+      d[p] += (255 - d[p]) * a; d[p + 1] += (255 - d[p + 1]) * a; d[p + 2] += (255 - d[p + 2]) * a;
+    }
+  }
+}
 export function process(warped, filter, rot, info) {
   info = info || analyze(warped);
-  let c = warped;
-  if (info.model && info.model.bend >= .6) c = dewarp(c, info.model); // retter ut buede linjer (inkluderer skjevhet)
-  else if (Math.abs(info.angle) >= .3) c = rotateFine(c, -info.angle * Math.PI / 180);
-  c = cropFrac(c, info.trim);
+  let c = geometry(warped, info);
+  const P = info.post, t = P.trim || {}, u = P.cut || {}, cr = { l: Math.max(t.l || 0, u.l || 0), r: Math.max(t.r || 0, u.r || 0), t: Math.max(t.t || 0, u.t || 0), b: Math.max(t.b || 0, u.b || 0) };
+  c = cropFrac(c, cr);
+  const bw = 1 - cr.l - cr.r, bh = 1 - cr.t - cr.b, box = P.box && { x0: (P.box.x0 - cr.l) / bw, x1: (P.box.x1 - cr.l) / bw, y0: (P.box.y0 - cr.t) / bh, y1: (P.box.y1 - cr.t) / bh };
   if (filter === 'orig') return { canvas: rot90(c, rot), info };
   let ch = info.charH;
   if (filter === 'doc' && ch && ch < 14) {
@@ -479,6 +641,7 @@ export function process(warped, filter, rot, info) {
     despeckle(out, W, H, Math.max(3, Math.round((ch ? ch * .12 : 2) ** 2)));
     for (let i = 0; i < n; i++) d[i * 4] = d[i * 4 + 1] = d[i * 4 + 2] = out[i];
   }
+  if (box) whiten(d, W, H, box, ch || 12);
   const o = mk(W, H); o.getContext('2d').putImageData(id, 0, 0);
   return { canvas: rot90(o, rot), info };
 }

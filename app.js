@@ -29,9 +29,16 @@ const fname = d => (d.name || '').replace(/[\\/:*?"<>|]+/g, '-').trim() || 'Skan
 function busy(t) { $('#busyT').textContent = t; $('#busy').classList.add('on'); }
 const unbusy = () => $('#busy').classList.remove('on');
 let toastTimer = 0, undoFn = null;
-function toast(t, undo) {
+function toast(t, undo, ms) {
   clearTimeout(toastTimer); $('#toastT').textContent = t; undoFn = undo || null; $('#toastB').hidden = !undo;
-  $('#toast').classList.add('on'); toastTimer = setTimeout(() => $('#toast').classList.remove('on'), undo ? 6000 : 3400);
+  $('#toast').classList.add('on'); toastTimer = setTimeout(() => $('#toast').classList.remove('on'), ms || (undo ? 6000 : 3400));
+}
+// Uskarpe deler kan ikke rettes i ettertid – si fra med en gang, mens arket ligger der
+const BLUR_AT = { top: 'Øverste del', bottom: 'Nederste del', mid: 'En del' };
+function blurWarn(info, n) {
+  const b = info && info.blur; if (!b || !b.bad) return false;
+  toast(`${n ? `Side ${n}: ` : ''}${BLUR_AT[b.where]} av siden er uskarp. Ta bildet på nytt: hold telefonen rett over siden, litt lenger unna, og vent til den har fokusert.`, null, 8000);
+  return true;
 }
 $('#toastB').onclick = () => { const f = undoFn; undoFn = null; $('#toast').classList.remove('on'); f && f(); };
 
@@ -229,12 +236,22 @@ function detectLoop() {
     if (mv > .12) CAM.needChange = false; // nytt ark (eller kameraet flyttet)
   } else if (now - CAM.lastSeen > 600) { CAM.live = null; CAM.stable = 0; CAM.needChange = false; }
   // Skarphet midt i arket, i full oppløsning: venter til fokuset har satt seg før automatisk bilde
-  const ctr = CAM.live ? [CAM.live.reduce((a, p) => a + p[0], 0) / 4 * vw, CAM.live.reduce((a, p) => a + p[1], 0) / 4 * vh] : [vw / 2, vh / 2];
-  const sv = sharpness(video, ctr[0], ctr[1]); CAM.sharp.push([now, sv]); CAM.sharp = CAM.sharp.filter(p => now - p[0] < 2500);
-  const focused = sv >= .82 * Math.max(...CAM.sharp.map(p => p[1])) && CAM.sharp.length >= 4;
-  const auto = ls.get('auto', true) && !CAM.needChange, held = CAM.stable ? now - CAM.stable : 0, need = 1200;
+  // …både midt på, og halvveis mot øvre og nedre kant (en bok buer seg, så fokuset kan treffe bare én del)
+  const Q = CAM.live ? CAM.live.map(p => [p[0] * vw, p[1] * vh]) : [[0, 0], [vw, 0], [vw, vh], [0, vh]], mid = (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+  const ctr = mid(mid(Q[0], Q[2], .5), mid(Q[1], Q[3], .5), .5), topM = mid(Q[0], Q[1], .5), botM = mid(Q[3], Q[2], .5);
+  const sv = [ctr, mid(ctr, topM, .6), mid(ctr, botM, .6)].map(p => sharpness(video, p[0], p[1]));
+  CAM.sharp.push([now, sv]); CAM.sharp = CAM.sharp.filter(p => now - p[0] < 2500);
+  const focused = CAM.sharp.length >= 4 && sv.every((v, i) => v >= .82 * Math.max(...CAM.sharp.map(p => p[1][i])));
+  // Skrått kamera: den fjerne delen av siden havner utenfor skarpheten. Venter litt på at telefonen holdes rett over.
+  let tilt = false;
+  if (CAM.live) {
+    const P = CAM.live.map(p => [p[0] * vw, p[1] * vh]), D = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+    const r1 = Math.min(D(P[0], P[1]), D(P[3], P[2])) / Math.max(D(P[0], P[1]), D(P[3], P[2])), r2 = Math.min(D(P[0], P[3]), D(P[1], P[2])) / Math.max(D(P[0], P[3]), D(P[1], P[2]));
+    tilt = Math.min(r1, r2) < .82;
+  }
+  const auto = ls.get('auto', true) && !CAM.needChange, held = CAM.stable ? now - CAM.stable : 0, need = tilt ? 4000 : 1200;
   $('#shutter').style.setProperty('--p', auto && CAM.live ? Math.min(1, held / need) : 0);
-  $('#camHint').textContent = !CAM.live ? 'Sikt mot dokumentet' : CAM.needChange ? 'Tatt! Legg på neste ark' : auto ? (held > need && !focused ? 'Fokuserer…' : held > 250 ? 'Hold stille…' : 'Dokument funnet') : 'Dokument funnet – trykk for å ta bilde';
+  $('#camHint').textContent = !CAM.live ? 'Sikt mot dokumentet' : CAM.needChange ? 'Tatt! Legg på neste ark' : tilt ? 'Hold telefonen rett over siden' : auto ? (held > need && !focused ? 'Fokuserer…' : held > 250 ? 'Hold stille…' : 'Dokument funnet') : 'Dokument funnet – trykk for å ta bilde';
   if (auto && CAM.live && held > need && focused && now - CAM.lastShot > 1500) shoot();
 }
 function drawLoop() {
@@ -272,7 +289,7 @@ async function shoot() {
   CAM.busy = false; CAM.stable = 0;
   if (!ls.get('batch', false)) { openEditor(c, 'crop', true); return; }
   CAM.count++; updCount(); CAM.needChange = true; const doc = S.doc;
-  CAM.queue = CAM.queue.then(async () => { const rec = await commitPage(doc, c); if (top() === 'cam') $('#camThumb').src = urlOf(rec.out); })
+  CAM.queue = CAM.queue.then(async () => { const rec = await commitPage(doc, c); if (top() === 'cam') { $('#camThumb').src = urlOf(rec.out); blurWarn(c.info, doc.pages.indexOf(rec) + 1); } })
     .catch(e => { console.error(e); toast('Kunne ikke behandle bildet'); });
 }
 // Fotografi i kameraets fulle oppløsning (ikke bare videobildet)
@@ -365,7 +382,8 @@ async function preview() {
     const { canvas, info } = process(c.warped, c.filter, c.rot, c.info); c.info = info;
     if (S.cur === c) $('#pvBox').replaceChildren(canvas);
     const desc = FILTERS.find(f => f[0] === c.filter)[2], a = info.model && info.model.bend >= .6 ? ' · buede linjer rettet ut' : Math.abs(info.angle) >= .3 ? ` · teksten rettet opp ${nb(Math.abs(info.angle).toFixed(1))}°` : '';
-    $('#adjInfo').textContent = desc + a;
+    $('#adjInfo').textContent = desc + a + (info.blur?.bad ? ' · deler av bildet er uskarpe' : '');
+    if (!c.blurShown && !c.id) { c.blurShown = true; blurWarn(info); }
   } catch (e) { console.error(e); toast('Kunne ikke behandle siden'); } finally { unbusy(); }
 }
 async function toAdjust() {
